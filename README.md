@@ -46,7 +46,7 @@ pip install -r requirements.txt
 mkdir yolo-models
 hf download OpenVINO/YOLO11s-fp16-ov --local-dir yolo-models
 python main.py --port /dev/ttyACM0 --robot-id my_follower_arm \
-    --yolo ~/yolo-models/YOLO11s-fp16-ov/yolo11s.xml --class-name brick
+    --yolo yolo-models/yolo11s.xml --class-name brick
 ```
 
 Debug images are written to `out/`: `detection.jpg` (YOLO box) and `grasp.jpg` (box and chosen grasp). Check them before approving the first motion.
