@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Pick a brick with the SO101: YOLO (NPU) -> hover -> GR-ConvNet grasp -> Pinocchio trajectory -> grasp -> lift.
+"""Pick a brick with the SO101: FastSAM + RealSense size filter -> hover -> GR-ConvNet grasp -> Pinocchio trajectory -> grasp -> lift.
 
 Example
   python main.py --port /dev/ttyACM0 --robot-id my_follower_arm \
-      --yolo ~/models/YOLO11s-fp16-ov/yolo11s.xml --class-name brick
+      --fastsam yolo-finetune/fastsam-models/FastSAM-s.pt --object-size 0.02
 """
 import argparse
 import sys
@@ -18,7 +18,7 @@ from armController import ArmController
 from kinematics import PlanningError
 from realsenseCamera import RealSenseCamera
 from roboticGrasp import RoboticGrasp
-from yoloDetection import YoloDetector
+from samDetection import FastSamDetector
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -27,11 +27,11 @@ def parse():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--port", required=True, help="serial port of the arm, e.g. /dev/ttyACM0")
     p.add_argument("--robot-id", default="my_follower_arm")
-    p.add_argument("--yolo", required=True, help="YOLO OpenVINO IR (.xml), e.g. YOLO11s-fp16-ov/yolo11s.xml")
-    p.add_argument("--yolo-device", default="NPU")
-    p.add_argument("--class-name", default="brick")
-    p.add_argument("--class-id", type=int, default=None, help="overrides --class-name")
-    p.add_argument("--conf", type=float, default=0.4)
+    p.add_argument("--fastsam", default="FastSAM-s.pt", help="FastSAM checkpoint (.pt)")
+    p.add_argument("--sam-device", default="cpu", help="torch device for FastSAM: cpu, xpu, cuda")
+    p.add_argument("--conf", type=float, default=0.4, help="FastSAM mask confidence")
+    p.add_argument("--object-size", type=float, default=0.02, help="wanted object side length (m), measured with depth")
+    p.add_argument("--size-tol", type=float, default=0.4, help="allowed size error as a fraction of --object-size")
     p.add_argument("--grasp-model", default=str(ROOT / "convert-robotic-grasping/models/grconvnet-jacquard-v2/model.xml"))
     p.add_argument("--calib", default=str(ROOT / "hand-eye-calibration/hand_eye_result.json"))
     p.add_argument("--urdf", default=str(ROOT / "hand-eye-calibration/so101_new_calib.urdf"))
@@ -65,10 +65,10 @@ def confirm(args, msg):
         raise KeyboardInterrupt
 
 
-def pick_detection(detector, cam, class_id, tries=30):
+def pick_detection(detector, cam, tries=30):
     for _ in range(tries):
         rgb, depth = cam.read()
-        dets = detector.detect(rgb, class_id)
+        dets = detector.detect(rgb, depth, cam.K)
         if dets:
             return rgb, depth, dets[0]
     return None
@@ -100,7 +100,7 @@ def save_debug(out, name, rgb, det=None, g2d=None):
     if det is not None:
         x1, y1, x2, y2 = (int(v) for v in det.box)
         cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 2)
-        cv2.putText(img, f"{det.label} {det.conf:.2f}", (x1, max(y1 - 6, 12)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+        cv2.putText(img, f"{det.size_m[0] * 1000:.0f}x{det.size_m[1] * 1000:.0f}mm {det.conf:.2f}", (x1, max(y1 - 6, 12)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
     if g2d is not None:
         c = np.array([g2d.u, g2d.v])
         d = np.array([np.cos(g2d.angle), np.sin(g2d.angle)]) * g2d.width_px / 2
@@ -114,9 +114,9 @@ def main():
     Path(args.out).mkdir(exist_ok=True)
     T_base_cam = util.load_T_base_cam(args.calib)
 
-    detector = YoloDetector(args.yolo, args.yolo_device, conf=args.conf)
-    class_id = args.class_id if args.class_id is not None else detector.class_id_of(args.class_name)
-    grasper = RoboticGrasp(args.grasp_model, "CPU", args.jaw_axis)
+    detector = FastSamDetector(args.fastsam, args.sam_device, conf=args.conf,
+                               object_size=args.object_size, size_tol=args.size_tol)
+    grasper = RoboticGrasp(args.grasp_model, "GPU", args.jaw_axis)
     cam = RealSenseCamera()
     cam.warmup()
     arm = ArmController(args.port, args.robot_id, args.urdf, max_joint_speed=args.speed, min_z=args.min_z)
@@ -125,8 +125,8 @@ def main():
         confirm(args, f"Move to the home pose {np.round(args.home, 1).tolist()}?")
         arm.go_home(args.home, args.home_gripper)
 
-        # 1-2. camera + YOLO detection of the brick
-        found = pick_detection(detector, cam, class_id)
+        # 1-2. camera + FastSAM detection (size-filtered by depth) of the brick
+        found = pick_detection(detector, cam)
         if found is None:
             sys.exit("no brick detected")
         rgb, depth, det = found
@@ -142,7 +142,7 @@ def main():
         if win.size == 0:
             sys.exit("no valid depth on the brick")
         p_base = util.transform_point(T_base_cam, util.deproject(u, v, float(np.median(win)), cam.K))
-        print(f"brick: conf {det.conf:.2f}, pixel ({u:.0f}, {v:.0f}), base xyz {np.round(p_base, 3)} m")
+        print(f"brick: size {det.size_m[0] * 1000:.0f}x{det.size_m[1] * 1000:.0f} mm, conf {det.conf:.2f}, pixel ({u:.0f}, {v:.0f}), base xyz {np.round(p_base, 3)} m")
 
         # 5. move above the brick (jaws tangential, tool pointing down), path planned by Pinocchio
         radial = p_base[:2] / max(np.linalg.norm(p_base[:2]), 1e-6)
@@ -155,7 +155,7 @@ def main():
         # 6. grasp network on RGB + depth -> 2D grasp -> target matrix
         if not args.infer_first:
             time.sleep(0.5)
-            again = pick_detection(detector, cam, class_id, tries=10)
+            again = pick_detection(detector, cam, tries=10)
             if again is not None:
                 rgb, depth, det = again
             else:
