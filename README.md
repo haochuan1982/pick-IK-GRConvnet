@@ -35,16 +35,18 @@ Every move is planned and checked before the arm moves. The script asks for conf
 - The GR-ConvNet IR from [convert-robotic-grasping.md](convert-robotic-grasping.md) in `convert-robotic-grasping/models/grconvnet-jacquard-v2/`.
 - A YOLO OpenVINO model that detects bricks. `OpenVINO/YOLO11s-fp16-ov` on Hugging Face is trained on COCO, which has no brick class, so use a brick-trained model (or pass `--class-id` to test with another object). If `metadata.yaml` is next to the `.xml`, class names are read from it.
 
-```bash
-pip install -r pick-and-place/requirements.txt   # numpy, opencv, openvino, pin, pyyaml, pyrealsense2, lerobot
-```
-
 ## Usage
 
 ```bash
+git clone https://github.com/haochuan1982/pick-IK-GRConvnet.git pick-and-place
 cd pick-and-place
+conda create -n pick-and-place python=3.12
+conda activate pick-and-place
+pip install -r requirements.txt
+mkdir yolo-models
+hf download OpenVINO/YOLO11s-fp16-ov --local-dir yolo-models
 python main.py --port /dev/ttyACM0 --robot-id my_follower_arm \
-    --yolo ~/models/YOLO11s-fp16-ov/yolo11s.xml --class-name brick
+    --yolo ~/yolo-models/YOLO11s-fp16-ov/yolo11s.xml --class-name brick
 ```
 
 Debug images are written to `out/`: `detection.jpg` (YOLO box) and `grasp.jpg` (box and chosen grasp). Check them before approving the first motion.
