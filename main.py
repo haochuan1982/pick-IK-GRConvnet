@@ -3,7 +3,7 @@
 
 Example
   python main.py --port /dev/ttyACM0 --robot-id my_follower_arm \
-      --fastsam yolo-finetune/fastsam-models/FastSAM-s.pt --object-size 0.02
+      --fastsam fastSAM-model/FastSAM-s.pt --object-size 0.02
 """
 import argparse
 import sys
@@ -20,15 +20,15 @@ from realsenseCamera import RealSenseCamera
 from roboticGrasp import RoboticGrasp
 from samDetection import FastSamDetector
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parent
 
 
 def parse():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--port", required=True, help="serial port of the arm, e.g. /dev/ttyACM0")
     p.add_argument("--robot-id", default="my_follower_arm")
-    p.add_argument("--fastsam", default="FastSAM-s.pt", help="FastSAM checkpoint (.pt)")
-    p.add_argument("--sam-device", default="cpu", help="torch device for FastSAM: cpu, xpu, cuda")
+    p.add_argument("--fastsam", default=str(ROOT / "fastSAM-model/FastSAM-s.pt"), help="FastSAM checkpoint (.pt); the OpenVINO export is created next to it")
+    p.add_argument("--sam-device", default="GPU", help="OpenVINO device for FastSAM: CPU, GPU, NPU")
     p.add_argument("--conf", type=float, default=0.4, help="FastSAM mask confidence")
     p.add_argument("--object-size", type=float, default=0.02, help="wanted object side length (m), measured with depth")
     p.add_argument("--size-tol", type=float, default=0.4, help="allowed size error as a fraction of --object-size")

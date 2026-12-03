@@ -5,11 +5,17 @@ Needs `ultralytics` (pip install ultralytics) and a FastSAM checkpoint (FastSAM-
 """
 from dataclasses import dataclass
 
+import os
 import cv2
 import numpy as np
 
+import logging
+from pathlib import Path
+import torch
+import openvino as ov
+from ultralytics import FastSAM
+from ultralytics.models.fastsam import FastSAMPredictor
 from yoloDetection import Detection
-
 
 @dataclass
 class SizedDetection(Detection):
@@ -18,19 +24,78 @@ class SizedDetection(Detection):
     mask: np.ndarray = None     # HxW bool
 
 
+class OVWrapper:
+    def __init__(self, ov_model, device="CPU", stride=32, ov_config={}) -> None:
+        core = ov.Core()
+        self.model = core.compile_model(ov_model, device, ov_config)
+        self.stride = stride
+        self.format = "openvino"
+        self.pt = False
+        self.fp16 = False
+        self.names = {0: "object"}
+
+    def __call__(self, im, **_):
+        result = self.model(im)
+        return torch.from_numpy(result[0]), torch.from_numpy(result[1])
+
+
 class FastSamDetector:
-    def __init__(self, weights="FastSAM-s.pt", device="cpu", imgsz=640, conf=0.4, iou=0.9,
+    def __init__(self, weights="fastSAM-model/FastSAM-s.pt", device="CPU", imgsz=640, conf=0.4, iou=0.9,
                  object_size=0.02, size_tol=0.4, min_depth=0.15, max_depth=1.0):
         """object_size: wanted side length (m); both sides must be within +-size_tol (fraction) of it."""
-        from ultralytics import FastSAM
-        self.model = FastSAM(weights)
         self.device, self.imgsz, self.conf, self.iou = device, imgsz, conf, iou
         self.object_size, self.size_tol = object_size, size_tol
         self.min_depth, self.max_depth = min_depth, max_depth
 
+        w = Path(weights)
+        self.model = FastSAM(str(w))
+        # Ultralytics exports next to the .pt file: <dir>/<stem>_openvino_model/<stem>.xml
+        self.ov_model_path = w.with_name(w.stem + "_openvino_model") / (w.stem + ".xml")
+
+        overrides = dict(
+            conf=0.25,
+            task="segment",
+            mode="predict",
+            model=str(w),
+            save=False,
+            imgsz=self.imgsz
+        )
+        self.predictor = FastSAMPredictor(overrides=overrides)
+        self._init_ov_predictor(device=device)
+
+    def _convert_model(self, dynamic=False):
+        if not self.ov_model_path.exists():
+            self.model.export(
+                format="openvino",
+                dynamic=dynamic,
+                half=True,
+                imgsz=self.imgsz
+            )
+
+    def _init_ov_predictor(self, device="CPU"):
+        self._convert_model()
+
+        core = ov.Core()
+        available_devices = core.available_devices
+        if device.split(".")[0] not in available_devices:
+            device = "CPU"
+
+        ov_config = {}
+        if "GPU" in device:
+            ov_config = {"GPU_DISABLE_WINOGRAD_CONVOLUTION": "YES"}
+
+        wrapped_model = OVWrapper(
+            self.ov_model_path,
+            device=device,
+            stride=self.model.model.stride,
+            ov_config=ov_config
+        )
+        self.predictor.model = wrapped_model
+        self.model.predictor = self.predictor
+
     def segment(self, rgb):
         """All masks FastSAM finds: list of (HxW bool mask, conf)."""
-        r = self.model(rgb[:, :, ::-1], device=self.device, retina_masks=True, imgsz=self.imgsz,
+        r = self.model(rgb[:, :, ::-1], retina_masks=True, imgsz=self.imgsz,
                        conf=self.conf, iou=self.iou, verbose=False)[0]
         if r.masks is None:
             return []
